@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo, useCallback } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
@@ -17,12 +17,7 @@ import {
   Loader2,
   X,
 } from "lucide-react";
-import {
-  markIndividualLabourAttendance,
-  clearIndividualLabourAttendance,
-  bulkMarkIndividualLabourAttendance,
-  type BulkAttendanceEntry,
-} from "./actions";
+import type { BulkAttendanceEntry } from "./attendance-service";
 import { toast } from "sonner";
 
 type AttendanceRecord = {
@@ -57,7 +52,8 @@ function getUtcDateKey(dInput: string | Date): string | null {
 export function LabourAttendanceCalendar({ labour, initialAttendances }: Props) {
   const [currentDate, setCurrentDate] = useState(new Date());
   const [attendances, setAttendances] = useState<AttendanceRecord[]>(initialAttendances || []);
-  const [updatingDays, setUpdatingDays] = useState<Record<number, boolean>>({});
+  const [savingDates, setSavingDates] = useState<Record<string, number>>({});
+  const requestSeqRef = useRef<Record<string, number>>({});
   const [mounted, setMounted] = useState(false);
 
   // Bulk Attendance State
@@ -78,6 +74,21 @@ export function LabourAttendanceCalendar({ labour, initialAttendances }: Props) 
   useEffect(() => {
     setAttendances(initialAttendances || []);
   }, [initialAttendances]);
+
+  const activeSavesCount = useMemo(
+    () => Object.values(savingDates).reduce((sum, count) => sum + count, 0),
+    [savingDates]
+  );
+
+  useEffect(() => {
+    if (activeSavesCount === 0 && !isBulkSaving) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [activeSavesCount, isBulkSaving]);
 
   const standardDailyRate =
     typeof labour?.dailyWage === "string"
@@ -246,29 +257,50 @@ export function LabourAttendanceCalendar({ labour, initialAttendances }: Props) 
     return standardDailyRate;
   };
 
-  // Instant optimistic single-day update (no blocking RSC transition queue)
+  const adjustSavingDate = (dateStr: string, delta: number) => {
+    setSavingDates((prev) => {
+      const nextCount = (prev[dateStr] || 0) + delta;
+      if (nextCount <= 0) {
+        const { [dateStr]: _, ...rest } = prev;
+        return rest;
+      }
+      return { ...prev, [dateStr]: nextCount };
+    });
+  };
+
+  // Instant optimistic single-day update via parallel REST API (no Next.js Server Action queue or RSC re-render)
   const handleMarkHajari = async (day: number, val: string | number) => {
     const dateStr = `${year}-${String(month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
     const existingAtt = attendanceMap.get(dateStr);
+    const seq = (requestSeqRef.current[dateStr] || 0) + 1;
+    requestSeqRef.current[dateStr] = seq;
 
     if (val === "clear") {
-      setUpdatingDays((prev) => ({ ...prev, [day]: true }));
-      // Optimistic remove
+      adjustSavingDate(dateStr, 1);
       setAttendances((prev) => prev.filter((a) => getUtcDateKey(a.date) !== dateStr));
 
       try {
-        const res = await clearIndividualLabourAttendance(labour.id, dateStr);
-        if ("error" in res) {
-          if (existingAtt) setAttendances((prev) => [...prev, existingAtt]);
-          toast.error(res.error);
+        const response = await fetch(`/api/supervisor/labours/${labour.id}/attendance`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "clear", dateStr }),
+        });
+        const res = await response.json();
+        if (!response.ok || res?.error) {
+          if (requestSeqRef.current[dateStr] === seq && existingAtt) {
+            setAttendances((prev) => [...prev, existingAtt]);
+          }
+          toast.error(res?.error || "Failed to clear attendance");
           return;
         }
         toast.success(`Cleared attendance for ${day} ${monthNames[month]}`);
       } catch (err: any) {
-        if (existingAtt) setAttendances((prev) => [...prev, existingAtt]);
+        if (requestSeqRef.current[dateStr] === seq && existingAtt) {
+          setAttendances((prev) => [...prev, existingAtt]);
+        }
         toast.error(err?.message || "Failed to clear attendance");
       } finally {
-        setUpdatingDays((prev) => ({ ...prev, [day]: false }));
+        adjustSavingDate(dateStr, -1);
       }
       return;
     }
@@ -308,36 +340,46 @@ export function LabourAttendanceCalendar({ labour, initialAttendances }: Props) 
       createdAt: new Date().toISOString(),
     };
 
-    setUpdatingDays((prev) => ({ ...prev, [day]: true }));
-    // Instant UI update
+    adjustSavingDate(dateStr, 1);
     setAttendances((prev) => {
       const filtered = prev.filter((a) => getUtcDateKey(a.date) !== dateStr);
       return [...filtered, optimisticRecord];
     });
 
     try {
-      const res = await markIndividualLabourAttendance(labour.id, dateStr, hajari);
-      if ("error" in res) {
+      const response = await fetch(`/api/supervisor/labours/${labour.id}/attendance`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "mark", dateStr, hajari }),
+      });
+      const res = await response.json();
+      if (!response.ok || res?.error) {
+        if (requestSeqRef.current[dateStr] === seq) {
+          setAttendances((prev) => {
+            const filtered = prev.filter((a) => getUtcDateKey(a.date) !== dateStr);
+            return existingAtt ? [...filtered, existingAtt] : filtered;
+          });
+        }
+        toast.error(res?.error || "Failed to mark attendance");
+        return;
+      }
+      if (requestSeqRef.current[dateStr] === seq && res?.record) {
+        setAttendances((prev) => {
+          const filtered = prev.filter((a) => getUtcDateKey(a.date) !== dateStr);
+          return [...filtered, res.record];
+        });
+      }
+      toast.success(`Marked ${hajari} Hajari for ${day} ${monthNames[month]}`);
+    } catch (err: any) {
+      if (requestSeqRef.current[dateStr] === seq) {
         setAttendances((prev) => {
           const filtered = prev.filter((a) => getUtcDateKey(a.date) !== dateStr);
           return existingAtt ? [...filtered, existingAtt] : filtered;
         });
-        toast.error(res.error);
-        return;
       }
-      setAttendances((prev) => {
-        const filtered = prev.filter((a) => getUtcDateKey(a.date) !== dateStr);
-        return [...filtered, res.record];
-      });
-      toast.success(`Marked ${hajari} Hajari for ${day} ${monthNames[month]}`);
-    } catch (err: any) {
-      setAttendances((prev) => {
-        const filtered = prev.filter((a) => getUtcDateKey(a.date) !== dateStr);
-        return existingAtt ? [...filtered, existingAtt] : filtered;
-      });
       toast.error(err?.message || "Failed to mark attendance");
     } finally {
-      setUpdatingDays((prev) => ({ ...prev, [day]: false }));
+      adjustSavingDate(dateStr, -1);
     }
   };
 
@@ -397,15 +439,20 @@ export function LabourAttendanceCalendar({ labour, initialAttendances }: Props) 
 
     setIsBulkSaving(true);
     try {
-      const res = await bulkMarkIndividualLabourAttendance(labour.id, entries);
-      if ("error" in res) {
-        toast.error(res.error);
+      const response = await fetch(`/api/supervisor/labours/${labour.id}/attendance`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "bulk", entries }),
+      });
+      const res = await response.json();
+      if (!response.ok || res?.error) {
+        toast.error(res?.error || "Failed to save bulk attendance");
         return;
       }
 
       const updatedDateKeys = new Set<string>([
-        ...res.records.map((r) => getUtcDateKey(r.date)).filter((k): k is string => Boolean(k)),
-        ...res.deletedDates,
+        ...(res.records || []).map((r: AttendanceRecord) => getUtcDateKey(r.date)).filter((k: string | null): k is string => Boolean(k)),
+        ...(res.deletedDates || []),
       ]);
 
       setAttendances((prev) => {
@@ -520,6 +567,12 @@ export function LabourAttendanceCalendar({ labour, initialAttendances }: Props) 
               <div>
                 <CardTitle className="text-xl font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
                   {monthNames[month]} {year}
+                  {activeSavesCount > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 px-2 py-0.5 text-[11px] font-semibold text-blue-600 dark:text-blue-400">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      Saving ({activeSavesCount})...
+                    </span>
+                  )}
                 </CardTitle>
                 <p className="text-xs text-slate-500 mt-0.5">
                   {bulkMode
@@ -759,6 +812,7 @@ export function LabourAttendanceCalendar({ labour, initialAttendances }: Props) 
 
                   const canToggleBulk = bulkMode && !isFuture && !isInactive && !isLocked && !isBeforeJoining;
                   const isSelected = bulkMode && selectedDays.has(day);
+                  const isSavingDay = (savingDates[dateStr] || 0) > 0;
 
                   let cardBg = "bg-white dark:bg-slate-900 hover:border-blue-400";
                   if (isInactive) cardBg = "bg-slate-100 dark:bg-slate-800/40 border-slate-200 dark:border-slate-800 opacity-60 grayscale";
@@ -802,6 +856,7 @@ export function LabourAttendanceCalendar({ labour, initialAttendances }: Props) 
                                   : "text-rose-700 dark:text-rose-300 bg-rose-100/80 dark:bg-rose-900/50"
                               }`}
                             >
+                              {isSavingDay && <Loader2 className="h-2.5 w-2.5 animate-spin shrink-0" />}
                               {hajariNum > 0 ? `${hajariNum} Hajari` : "Absent"}
                             </div>
                           )
@@ -844,10 +899,7 @@ export function LabourAttendanceCalendar({ labour, initialAttendances }: Props) 
                             </div>
                           ) : (
                             <select
-                              disabled={updatingDays[day] || false}
-                              className={`w-full text-xs font-bold bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded p-1 text-slate-700 dark:text-slate-300 focus:outline-none focus:border-blue-500 cursor-pointer ${
-                                updatingDays[day] ? "opacity-60" : ""
-                              }`}
+                              className="w-full text-xs font-bold bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded p-1 text-slate-700 dark:text-slate-300 focus:outline-none focus:border-blue-500 cursor-pointer"
                               value={att ? String(hajariNum) : ""}
                               onChange={(e) => handleMarkHajari(day, e.target.value)}
                             >
