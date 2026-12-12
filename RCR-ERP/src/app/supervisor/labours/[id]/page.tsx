@@ -187,7 +187,17 @@ export default async function SupervisorLabourDetailsPage({ params }: { params: 
         {/* Main Content: Attendance Calendar */}
         <div className="w-full">
           <LabourAttendanceCalendar 
-            labour={{ id: labour.id, name: labour.name, dailyWage, isForeman, active: labour.active, statusHistory: formattedStatusHistory }} 
+            labour={{
+              id: labour.id,
+              name: labour.name,
+              dailyWage,
+              isForeman,
+              active: labour.active,
+              joiningDate: (labour.joiningDate || labour.createdAt)
+                ? new Date(labour.joiningDate || labour.createdAt).toISOString()
+                : null,
+              statusHistory: formattedStatusHistory,
+            }} 
             initialAttendances={formattedAttendances} 
           />
         </div>
